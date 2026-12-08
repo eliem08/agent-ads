@@ -1,6 +1,7 @@
 """Operating commands: run the ad server against a persistent store (also served by the web app).
 
-Spend is a ledger: `report` shows what each advertiser owes. Daily budgets reset by themselves when the
+Spend is a ledger: `report` shows what each advertiser owes, `invoice-send` bills it through Stripe, and
+agents that show ads earn a revenue share of each billed click, paid out through Stripe Connect (payout-send). Daily budgets reset by themselves when the
 date changes, and impressions older than a week are dropped so the store stays small.
 """
 
@@ -10,9 +11,20 @@ import os
 from dataclasses import asdict
 from datetime import date, timedelta
 
+from . import connect, invoicing
 from .core import AdServer, Campaign
 
-OPS = ("campaign-add", "campaign-pause", "serve", "click", "convert", "report")
+OPS = (
+    "campaign-add",
+    "campaign-pause",
+    "serve",
+    "click",
+    "convert",
+    "report",
+    "revshare-set",
+    *invoicing.COMMANDS,
+    *connect.COMMANDS,
+)
 KEEP_DAYS = 7
 
 
@@ -39,6 +51,8 @@ def load(path: str, today: date | None = None) -> AdServer:
     srv.impressions = {k: v for k, v in doc.get("impressions", {}).items() if v.get("day", "") >= cutoff}
     srv.paused = set(doc.get("paused", []))
     srv.billed = dict(doc.get("billed", {}))  # lifetime, unlike Campaign.spent which resets daily
+    srv.agent_earned = dict(doc.get("agent_earned", {}))  # lifetime revenue share per agent
+    srv.revshare = float(doc.get("revshare", 0.0))
     srv._ids = itertools.count(int(doc.get("next_id", 1)))
     srv.day = doc.get("day", today.isoformat())
     if srv.day != today.isoformat():  # a new day: budgets refill
@@ -58,6 +72,8 @@ def save(srv: AdServer, path: str):
         "impressions": srv.impressions,
         "paused": sorted(srv.paused),
         "billed": srv.billed,
+        "agent_earned": getattr(srv, "agent_earned", {}),
+        "revshare": getattr(srv, "revshare", 0.0),
         "next_id": next_id,
         "day": srv.day,
     }
@@ -98,18 +114,34 @@ def add_ops(sub):
     p.add_argument("--intent", required=True)
     p.add_argument("--constraint", action="append", default=[], help="user constraint, e.g. max_price=150")
     p.add_argument("--organic", nargs="*", default=[], help="the agent's own unpaid picks, kept apart")
+    p.add_argument("--agent", default="", help="the agent showing the ads: it earns the revenue share on clicks")
     sub.add_parser("click", help="the user chose a sponsored result: bill the click").add_argument("impression_id")
     p = sub.add_parser("convert", help="the click led to a purchase")
     p.add_argument("impression_id")
     p.add_argument("--value", type=float, required=True)
     sub.add_parser("report", help="impressions, clicks, spend and return per campaign")
+    p = sub.add_parser("revshare-set", help="share of each billed click paid to the agent that showed the ad")
+    p.add_argument("percent", type=float)
+    invoicing.add_commands(sub)
+    connect.add_commands(sub)
     for name in OPS:
         sub.choices[name].add_argument("--store", default=store)
 
 
 def run_ops(a) -> int:
+    if a.cmd in invoicing.COMMANDS:
+        return invoicing.run_command(a, _owed, "agent-ads", "Sponsored clicks")
+    if a.cmd in connect.COMMANDS:
+        return connect.run_command(a, _agent_earned, "agent-ads")
     try:
         srv = load(a.store)
+        if a.cmd == "revshare-set":
+            if not 0 <= a.percent <= 90:
+                raise AdsError("the revenue share must be between 0 and 90 percent")
+            srv.revshare = a.percent / 100
+            save(srv, a.store)
+            print(f"agents that show an ad now earn {a.percent:g}% of each billed click")
+            return 0
         _run(srv, a)
         save(srv, a.store)
         return 0
@@ -143,14 +175,21 @@ def _run(srv: AdServer, a):
             result = srv.auction(a.query, a.intent, pairs(a.constraint, "constraint"), a.organic)
         finally:
             srv.campaigns = live
+        agent = a.agent.strip()[:60]
         for w in result["sponsored"]:
             srv.impressions[w["impression_id"]]["day"] = srv.day
+            if agent:
+                srv.impressions[w["impression_id"]]["agent"] = agent
         print(json.dumps(result, indent=2))
     elif c == "click":
-        cid = _imp(srv, a.impression_id)["campaign"]
+        imp = _imp(srv, a.impression_id)
+        cid = imp["campaign"]
         charge = srv.click(a.impression_id)
         srv.billed[cid] = round(srv.billed.get(cid, 0.0) + charge, 2)
-        print(f"billed ${charge:.2f}")
+        share = round(charge * srv.revshare, 4) if imp.get("agent") else 0.0
+        if share:
+            srv.agent_earned[imp["agent"]] = round(srv.agent_earned.get(imp["agent"], 0.0) + share, 4)
+        print(f"billed ${charge:.2f}" + (f"; {imp['agent']} earns ${share:.2f}" if share else ""))
     elif c == "convert":
         _imp(srv, a.impression_id)
         srv.convert(a.impression_id, a.value)
@@ -169,3 +208,21 @@ def _run(srv: AdServer, a):
             )
         if not srv.campaigns:
             print("no campaigns yet")
+        for agent, amount in sorted(srv.agent_earned.items()):
+            print(f"agent {agent:<20} revenue share earned ${amount:,.2f}")
+
+
+def _owed(store: str) -> dict:
+    """Running total each advertiser owes: every click ever billed to their campaigns."""
+    srv = load(store)
+    owed: dict = {}
+    for cid, amount in srv.billed.items():
+        c = srv.campaigns.get(cid)
+        if c and amount > 0:
+            owed[c.advertiser] = round(owed.get(c.advertiser, 0.0) + amount, 2)
+    return owed
+
+
+def _agent_earned(store: str) -> dict:
+    """Running total of revenue share each agent has earned (the ledger only ever adds to it)."""
+    return {a: round(v, 2) for a, v in load(store).agent_earned.items() if v > 0}

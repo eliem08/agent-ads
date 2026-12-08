@@ -1,5 +1,11 @@
 [
  {
+  "op": "revshare-set",
+  "payload": {
+   "percent": 30.0
+  }
+ },
+ {
   "op": "campaign-add",
   "payload": {
    "advertiser": "Acme",
@@ -27,7 +33,8 @@
    "intent": "buy",
    "constraint": [
     "max_price=150"
-   ]
+   ],
+   "agent": "shopbot"
   }
  },
  {
@@ -61,5 +68,14 @@
  {
   "op": "demo",
   "payload": {}
+ },
+ {
+  "op": "invoice-send",
+  "payload": {
+   "currency": "usd",
+   "min": 0.01,
+   "days_due": 14,
+   "dry_run": true
+  }
  }
 ]

@@ -17,9 +17,9 @@ Customers receive a release archive with the wheel and the examples. Python 3.10
 
 ```bash
 pip install agent_ads-0.1.0-py3-none-any.whl
+agent-ads revshare-set 30 --store ads.json
 agent-ads campaign-add Acme "Acme Trail Shoe" --intents buy --keywords running shoes trail --bid 1.2 --daily-budget 20 --attr price=120 --store ads.json
-agent-ads serve --query "best trail running shoes" --intent buy --constraint max_price=150 --store ads.json
-agent-ads click I2 --store ads.json
+agent-ads serve --query "best trail running shoes" --intent buy --constraint max_price=150 --agent shopbot --store ads.json
 ```
 
 ## Web app and API
@@ -34,7 +34,7 @@ docker build -t agent-ads . && docker run -p 8000:8000 -e API_KEYS=sk_... -v age
 
 Every API call needs `Authorization: Bearer <key>` once any key exists; a server on a public address refuses to start without one. Calls are rate-limited per key (60/min, `--rate`) and metered: `agent-ads-web usage` prints calls per key for billing.
 
-Endpoints: `POST /api/demo`, `POST /api/auction`, `POST /api/campaign-add`, `POST /api/campaign-pause`, `POST /api/serve`, `POST /api/click`, `POST /api/convert`, `POST /api/report`, plus `GET /healthz` and `GET /api/spec` (machine-readable field list).
+Endpoints: `POST /api/demo`, `POST /api/auction`, `POST /api/campaign-add`, `POST /api/campaign-pause`, `POST /api/serve`, `POST /api/click`, `POST /api/convert`, `POST /api/report`, `POST /api/revshare-set`, `POST /api/billing-customer`, `POST /api/invoice-send`, `POST /api/invoices`, `POST /api/payee-onboard`, `POST /api/payee-status`, `POST /api/payout-send`, plus `GET /healthz` and `GET /api/spec` (machine-readable field list).
 Files are sent as `{"name": ..., "content": ...}`, folders as `{"files": [...]}` or a base64 zip.
 
 ## Deploy and sell
@@ -96,6 +96,30 @@ Proprietary. Copyright (c) 2026 eliem08. All rights reserved. Use requires a pai
 pip install -e .
 agent-ads demo
 ```
+
+## Billing advertisers and paying agents
+
+```bash
+agent-ads revshare-set 30                                   # agents earn 30% of each click they bring
+agent-ads serve --query "trail shoes" --intent buy --agent shopbot
+agent-ads click I3                                          # billed $4.01; shopbot earns $1.20
+agent-ads billing-customer Acme --email ap@acme.example     # once per advertiser
+agent-ads invoice-send                                      # Stripe invoices for clicks not yet invoiced
+agent-ads payee-onboard shopbot --email dev@shopbot.example # Stripe Connect account for the agent's owner
+agent-ads payout-send                                       # pay each agent its share
+```
+
+- **Advertisers:** `invoice-send` bills each advertiser through Stripe for every click not on an earlier
+  invoice, and Stripe emails the invoice with a payment page.
+  - It needs `INVOICE_STRIPE_KEY`, kept apart from the hosted server's own billing key.
+  - Idempotency keys come from each advertiser's running total, so a rerun never bills twice.
+  - The amount is recorded only once Stripe has finalised the invoice.
+- **Agents:** `serve --agent NAME` records which agent showed the ads. A billed click credits that agent the
+  revenue share; repeat clicks are free and earn nothing.
+  - `payout-send` pays the shares through Stripe Connect (`CONNECT_STRIPE_KEY`), with the same safety as the
+    marketplaces: onboarding first, never paid twice.
+  - Pay agents from money collected: Stripe refuses a transfer the balance cannot cover.
+- **Not yet tested live:** tested with a stand-in for Stripe, not real advertisers or agents.
 
 ## Roadmap
 
