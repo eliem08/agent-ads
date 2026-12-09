@@ -17,9 +17,9 @@ Customers receive a release archive with the wheel and the examples. Python 3.10
 
 ```bash
 pip install agent_ads-0.1.0-py3-none-any.whl
+agent-ads affiliate-add Impact "Trail Runner X" --url https://network.example/aff/1 --commission-pct 8 --intents buy --keywords trail running --store ads.json
 agent-ads revshare-set 30 --store ads.json
 agent-ads campaign-add Acme "Acme Trail Shoe" --intents buy --keywords running shoes trail --bid 1.2 --daily-budget 20 --attr price=120 --store ads.json
-agent-ads serve --query "best trail running shoes" --intent buy --constraint max_price=150 --agent shopbot --store ads.json
 ```
 
 ## Web app and API
@@ -34,7 +34,7 @@ docker build -t agent-ads . && docker run -p 8000:8000 -e API_KEYS=sk_... -v age
 
 Every API call needs `Authorization: Bearer <key>` once any key exists; a server on a public address refuses to start without one. Calls are rate-limited per key (60/min, `--rate`) and metered: `agent-ads-web usage` prints calls per key for billing.
 
-Endpoints: `POST /api/demo`, `POST /api/auction`, `POST /api/campaign-add`, `POST /api/campaign-pause`, `POST /api/serve`, `POST /api/click`, `POST /api/convert`, `POST /api/report`, `POST /api/revshare-set`, `POST /api/billing-customer`, `POST /api/invoice-send`, `POST /api/invoices`, `POST /api/payee-onboard`, `POST /api/payee-status`, `POST /api/payout-send`, plus `GET /healthz` and `GET /api/spec` (machine-readable field list).
+Endpoints: `POST /api/demo`, `POST /api/auction`, `POST /api/campaign-add`, `POST /api/campaign-pause`, `POST /api/serve`, `POST /api/click`, `POST /api/convert`, `POST /api/report`, `POST /api/affiliate-add`, `POST /api/revshare-set`, `POST /api/billing-customer`, `POST /api/invoice-send`, `POST /api/invoices`, `POST /api/payee-onboard`, `POST /api/payee-status`, `POST /api/payout-send`, plus `GET /healthz` and `GET /api/spec` (machine-readable field list).
 Files are sent as `{"name": ..., "content": ...}`, folders as `{"files": [...]}` or a base64 zip.
 
 ## Deploy and sell
@@ -96,6 +96,24 @@ Proprietary. Copyright (c) 2026 eliem08. All rights reserved. Use requires a pai
 pip install -e .
 agent-ads demo
 ```
+
+## Earning before the first advertiser: affiliate offers
+
+```bash
+agent-ads affiliate-add Impact "Trail Runner X" --url https://your-affiliate-link --commission-pct 8 \
+    --intents buy --keywords trail running --attr price=110
+agent-ads serve --query "trail running shoes" --intent buy      # "Affiliate link via Impact"
+agent-ads convert I1 --value 110                                 # about $8.80 commission, paid by Impact
+```
+
+- **Paid campaigns come first.** Affiliate offers from networks you have joined (Amazon Associates, Impact, CJ
+  and the like) fill only the sponsored slots no paid campaign wins, under the same relevance and constraint
+  rules.
+- **Labelled:** each is marked "Affiliate link via <network>", and the disclosure says affiliate links may earn
+  a commission.
+- **Never billed to anyone.** A sale records an estimated commission; the network pays it, so agents' revenue
+  share does not apply to it.
+- Tracking a sale is up to the network (its own link and dashboard); `convert` records what you report.
 
 ## Billing advertisers and paying agents
 

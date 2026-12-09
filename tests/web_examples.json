@@ -1,5 +1,21 @@
 [
  {
+  "op": "affiliate-add",
+  "payload": {
+   "network": "Impact",
+   "offer": "Trail Runner X",
+   "url": "https://network.example/aff/1",
+   "commission_pct": 8.0,
+   "intents": [
+    "buy"
+   ],
+   "keywords": [
+    "trail",
+    "running"
+   ]
+  }
+ },
+ {
   "op": "revshare-set",
   "payload": {
    "percent": 30.0

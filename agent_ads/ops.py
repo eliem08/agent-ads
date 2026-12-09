@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import date, timedelta
 
 from . import connect, invoicing
-from .core import AdServer, Campaign
+from .core import SLOTS, AdServer, Campaign, _passes, relevance
 
 OPS = (
     "campaign-add",
@@ -22,6 +22,7 @@ OPS = (
     "convert",
     "report",
     "revshare-set",
+    "affiliate-add",
     *invoicing.COMMANDS,
     *connect.COMMANDS,
 )
@@ -36,6 +37,7 @@ def load(path: str, today: date | None = None) -> AdServer:
     today = today or date.today()
     srv = AdServer()
     srv.paused, srv.billed = set(), {}
+    srv.agent_earned, srv.revshare, srv.affiliates = {}, 0.0, {}
     try:
         with open(path, encoding="utf-8-sig") as fh:
             doc = json.load(fh)
@@ -53,6 +55,7 @@ def load(path: str, today: date | None = None) -> AdServer:
     srv.billed = dict(doc.get("billed", {}))  # lifetime, unlike Campaign.spent which resets daily
     srv.agent_earned = dict(doc.get("agent_earned", {}))  # lifetime revenue share per agent
     srv.revshare = float(doc.get("revshare", 0.0))
+    srv.affiliates = dict(doc.get("affiliates", {}))  # offers from affiliate networks: fill empty slots, never billed
     srv._ids = itertools.count(int(doc.get("next_id", 1)))
     srv.day = doc.get("day", today.isoformat())
     if srv.day != today.isoformat():  # a new day: budgets refill
@@ -74,6 +77,7 @@ def save(srv: AdServer, path: str):
         "billed": srv.billed,
         "agent_earned": getattr(srv, "agent_earned", {}),
         "revshare": getattr(srv, "revshare", 0.0),
+        "affiliates": getattr(srv, "affiliates", {}),
         "next_id": next_id,
         "day": srv.day,
     }
@@ -120,6 +124,14 @@ def add_ops(sub):
     p.add_argument("impression_id")
     p.add_argument("--value", type=float, required=True)
     sub.add_parser("report", help="impressions, clicks, spend and return per campaign")
+    p = sub.add_parser("affiliate-add", help="an affiliate-network offer that fills slots no paid campaign wins")
+    p.add_argument("network", help="e.g. Amazon Associates, Impact, CJ")
+    p.add_argument("offer")
+    p.add_argument("--url", required=True, help="your affiliate link (https)")
+    p.add_argument("--commission-pct", type=float, required=True, help="what the network pays on a sale, in %%")
+    p.add_argument("--intents", nargs="+", required=True)
+    p.add_argument("--keywords", nargs="+", required=True)
+    p.add_argument("--attr", action="append", default=[], help="offer attribute, e.g. price=120 (repeatable)")
     p = sub.add_parser("revshare-set", help="share of each billed click paid to the agent that showed the ad")
     p.add_argument("percent", type=float)
     invoicing.add_commands(sub)
@@ -175,12 +187,53 @@ def _run(srv: AdServer, a):
             result = srv.auction(a.query, a.intent, pairs(a.constraint, "constraint"), a.organic)
         finally:
             srv.campaigns = live
+        _fill_with_affiliates(srv, result, a.query, a.intent, pairs(a.constraint, "constraint"))
         agent = a.agent.strip()[:60]
         for w in result["sponsored"]:
             srv.impressions[w["impression_id"]]["day"] = srv.day
             if agent:
                 srv.impressions[w["impression_id"]]["agent"] = agent
         print(json.dumps(result, indent=2))
+    elif c == "affiliate-add":
+        url = a.url.strip()
+        if not url.startswith("https://") or len(url) > 2000:
+            raise AdsError("--url must be an https affiliate link")
+        if not 0 < a.commission_pct <= 90:
+            raise AdsError("--commission-pct must be between 0 and 90")
+        aid = f"AF{len(srv.affiliates) + 1}"
+        srv.affiliates[aid] = {
+            "network": a.network.strip()[:60],
+            "offer": a.offer.strip()[:200],
+            "url": url,
+            "commission_pct": a.commission_pct,
+            "intents": sorted(set(a.intents)),
+            "keywords": sorted(set(a.keywords)),
+            "attributes": pairs(a.attr, "--attr"),
+            "shown": 0,
+            "clicks": 0,
+            "conversions": 0,
+            "commission": 0.0,
+        }
+        print(f"{aid}: {a.offer} via {a.network}, {a.commission_pct:g}% commission; shown when no paid ad wins a slot")
+    elif c == "click" and _imp(srv, a.impression_id).get("affiliate"):
+        imp = _imp(srv, a.impression_id)
+        af = srv.affiliates[imp["affiliate"]]
+        if not imp.get("clicked"):
+            imp["clicked"] = True
+            af["clicks"] += 1
+        print(f"affiliate click, not billed: send the user to {af['url']}")
+    elif c == "convert" and _imp(srv, a.impression_id).get("affiliate"):
+        imp = _imp(srv, a.impression_id)
+        if not imp.get("clicked") or imp.get("converted"):
+            raise AdsError("a conversion needs one click first, and counts once")
+        if not 0 <= a.value <= 1_000_000:
+            raise AdsError("conversion value must be between 0 and 1000000")
+        af = srv.affiliates[imp["affiliate"]]
+        imp["converted"] = True
+        earned = round(a.value * af["commission_pct"] / 100, 2)
+        af["conversions"] += 1
+        af["commission"] = round(af["commission"] + earned, 2)
+        print(f"affiliate sale of ${a.value:,.2f}: about ${earned:,.2f} commission, paid by {af['network']}")
     elif c == "click":
         imp = _imp(srv, a.impression_id)
         cid = imp["campaign"]
@@ -208,6 +261,11 @@ def _run(srv: AdServer, a):
             )
         if not srv.campaigns:
             print("no campaigns yet")
+        for aid, af in srv.affiliates.items():
+            print(
+                f"affiliate {aid:<5}{af['network'][:16]:<18}{af['shown']:>6}{af['clicks']:>7}  "
+                f"{af['conversions']} sales, about ${af['commission']:,.2f} commission (paid by the network)"
+            )
         for agent, amount in sorted(srv.agent_earned.items()):
             print(f"agent {agent:<20} revenue share earned ${amount:,.2f}")
 
@@ -226,3 +284,44 @@ def _owed(store: str) -> dict:
 def _agent_earned(store: str) -> dict:
     """Running total of revenue share each agent has earned (the ledger only ever adds to it)."""
     return {a: round(v, 2) for a, v in load(store).agent_earned.items() if v > 0}
+
+
+def _fill_with_affiliates(srv: AdServer, result: dict, query: str, intent: str, constraints: dict):
+    """Slots no paid campaign won go to the most relevant affiliate offers, clearly labelled, never billed."""
+    free = SLOTS - len(result["sponsored"])
+    if free <= 0 or not srv.affiliates:
+        return
+    ranked = []
+    for aid, af in srv.affiliates.items():
+        probe = Campaign(
+            aid,
+            af["network"],
+            af["offer"],
+            set(af["intents"]),
+            set(af["keywords"]),
+            0.01,
+            1.0,
+            attributes=af["attributes"],
+        )
+        rel = relevance(probe, query, intent)
+        if rel >= 0.35 and _passes(probe, constraints):
+            ranked.append((rel, aid))
+    for rel, aid in sorted(ranked, reverse=True)[:free]:
+        af = srv.affiliates[aid]
+        imp_id = f"I{next(srv._ids)}"
+        srv.impressions[imp_id] = {"affiliate": aid, "cpc": 0.0}
+        af["shown"] += 1
+        result["sponsored"].append(
+            {
+                "impression_id": imp_id,
+                "sponsored": True,
+                "label": f"Affiliate link via {af['network']}",
+                "offer": af["offer"],
+                "url": af["url"],
+                "cpc": 0.0,
+                "relevance": rel,
+            }
+        )
+        result["organic"] = [o for o in result["organic"] if o != af["offer"]]
+    if result["sponsored"]:
+        result["disclosure"] = "Results marked sponsored are paid placements; affiliate links may earn us a commission."
